@@ -1,7 +1,10 @@
 #![allow(unused)]
 use crate::chunker::Chunker;
+use crate::errors::StorageError;
 use crate::storage::{Chunk, ChunkKey, DiskPointer, Object, ObjectKey, ObjectMetadata, Tombstone};
-use crate::writer::WriterCommand;
+use crate::writer::{ChunkCommand, ChunkWriter, ObjectWriter, WriterCommand, WriterRole};
+
+use std::io::Error;
 use std::{
     io,
     time::{SystemTime, UNIX_EPOCH},
@@ -9,6 +12,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     sync::{mpsc, oneshot},
+    try_join,
 };
 
 //TODO: seperate object writer from chunk writer with queue for object manifests and introduce proper replies
@@ -21,8 +25,8 @@ pub enum HashType {
 }
 
 pub struct Engine {
-    chunk_writers: Vec<WriteHandle>,
-    manifest_writers: Vec<WriteHandle>,
+    chunk_writers: Vec<WriteHandle<ChunkWriter>>,
+    manifest_writers: Vec<WriteHandle<ObjectWriter>>,
 }
 
 pub struct ObjectUpload<R> {
@@ -33,7 +37,7 @@ pub struct ObjectUpload<R> {
 }
 
 impl Engine {
-    pub async fn store_object<R>(&mut self, upload: ObjectUpload<R>) -> io::Result<()>
+    pub async fn store_object<R>(&self, upload: ObjectUpload<R>) -> io::Result<()>
     where
         R: AsyncRead + Unpin,
     {
@@ -113,10 +117,18 @@ impl Engine {
             }
         }
 
+        let mut pending_syncs = Vec::new();
+
         for (index, touched) in touched_writers.into_iter().enumerate() {
             if touched {
-                self.chunk_writers[index].sync().await?;
+                let rx = self.chunk_writers[index].sync().await?;
+                pending_syncs.push(rx);
             }
+        }
+
+        for rx in pending_syncs {
+            rx.await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer dropped"))??;
         }
 
         let creation_time = SystemTime::now()
@@ -162,25 +174,37 @@ impl Engine {
 }
 
 #[derive(Clone)]
-pub struct WriteHandle {
-    tx: mpsc::Sender<WriterCommand>,
+pub struct WriteHandle<R: WriterRole> {
+    tx: mpsc::Sender<R::Command>,
+    pub index: R::Index,
 }
 
-impl WriteHandle {
-    pub async fn send_chunk(&self, chunk: Chunk) -> io::Result<()> {
+impl WriteHandle <ChunkWriter> {
+    pub async fn send_chunk(&self, chunk: Chunk) -> Result<oneshot::Receiver<Result<(), StorageError>>, StorageError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(WriterCommand::PutChunk {
+            .send(ChunkCommand::PutChunk {
                 chunk,
                 reply: reply_tx,
             })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer is closed"))?;
-        reply_rx
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer dropped chunk reply"))?
+        Ok(reply_rx)
     }
 
+
+    pub async fn sync(&self) -> io::Result<oneshot::Receiver<io::Result<()>>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WriterCommand::Sync { reply: reply_tx })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer is closed"))?;
+
+        Ok(reply_rx)
+    }
+}
+
+impl WriteHandle<ObjectWriter> {
     pub async fn put_manifest(&self, object: Object) -> io::Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -191,16 +215,5 @@ impl WriteHandle {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer is closed"))?;
         Ok(())
-    }
-
-    pub async fn sync(&self) -> io::Result<()> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriterCommand::Sync { reply: reply_tx })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer is closed"))?;
-        reply_rx
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer dropped sync reply"))?
     }
 }

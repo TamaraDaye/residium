@@ -150,7 +150,7 @@ pub struct Tombstone {
     pub version: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Hash)]
 pub struct ChunkKey {
     pub hash: [u8; 32],
     pub length: usize,

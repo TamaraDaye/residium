@@ -1,9 +1,14 @@
 #![allow(unused)]
 use crate::storage::{
-    Chunk, DiskPointer, Entry, MemTable, Object, PackFile, RecordHeader, RecordType, Tombstone,
+    Chunk, ChunkKey, DiskPointer, Entry, MemTable, Object, ObjectKey, ObjectManifest, PackFile,
+    RecordHeader, RecordType, Tombstone,
 };
+
+use crate::errors::StorageError;
 use postcard;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::{future::Future, io, marker::PhantomData, path::PathBuf};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -16,8 +21,16 @@ const RECORD_HEADER_LEN: usize = 42;
 const FORMAT_VERSION: u8 = 1;
 const SEGMENT_SIZE: usize = 512 << 20; //512mb per chunk file
 
+pub type ChunkIndex = Arc<RwLock<HashMap<ChunkKey, DiskPointer>>>;
+pub type ObjectIndex = Arc<RwLock<HashMap<ObjectKey, Entry>>>;
+
 impl SegmentIo for File {
-    async fn open(data_dir: Option<&Path>, writer_id: u32, segment_id: u32) -> io::Result<Self> {
+    async fn open(
+        data_dir: Option<&Path>,
+        prefix: &str,
+        writer_id: u32,
+        segment_id: u32,
+    ) -> Result<Self, StorageError> {
         let dir = data_dir.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -32,42 +45,62 @@ impl SegmentIo for File {
             .append(true)
             .open(path)
             .await
+            .map_err(StorageError::Io)
     }
 
-    async fn sync(&mut self) -> io::Result<()> {
-        self.sync_data().await
-    }
-}
-
-impl SegmentIo for io::Cursor<Vec<u8>> {
-    async fn open(_dir: Option<&Path>, _writer_id: u32, _segment_id: u32) -> io::Result<Self> {
-        Ok(io::Cursor::new(Vec::new()))
-    }
-
-    async fn sync(&mut self) -> io::Result<()> {
-        Ok(())
+    async fn sync(&mut self) -> Result<(), StorageError> {
+        self.sync_data().await.map_err(StorageError::Io)
     }
 }
 
-pub enum WriterCommand {
+// impl SegmentIo for io::Cursor<Vec<u8>> {
+//     async fn open(_dir: Option<&Path>, _writer_id: u32, _segment_id: u32) -> io::Result<Self> {
+//         Ok(io::Cursor::new(Vec::new()))
+//     }
+
+//     async fn sync(&mut self) -> io::Result<()> {
+//         Ok(())
+//     }
+// }
+//
+
+pub enum ChunkCommand {
     PutChunk {
         chunk: Chunk,
-        reply: oneshot::Sender<io::Result<()>>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
     },
-    PutManifest {
-        object: Object,
-        reply: oneshot::Sender<io::Result<()>>,
-    },
-    PutTombstone {
-        tombstone: Tombstone,
-        reply: oneshot::Sender<io::Result<()>>,
-    },
+
     Sync {
-        reply: oneshot::Sender<io::Result<()>>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
     },
     Shutdown {
-        reply: oneshot::Sender<io::Result<()>>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
     },
+}
+
+pub enum ManifestCommand {
+    PutManifest {
+        object: Object,
+        reply: oneshot::Sender<Result<ObjectManifest, StorageError>>,
+    },
+
+    PutTombstone {
+        tombstone: Tombstone,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    Sync {
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+
+    Shutdown {
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+}
+
+pub trait WriterRole: Send + 'static {
+    type Index: Clone + Send + Sync + 'static;
+    type Command: Send + 'static;
+    const FILE_PREFIX: &'static str;
 }
 
 pub enum WriterState {
@@ -77,11 +110,8 @@ pub enum WriterState {
     Failed,
     Stopped,
 }
-fn encode_mainfest_header(
-    payload_length: u64,
-    hash: &[u8],
-    record: RecordType,
-) -> [u8; RECORD_HEADER_LEN] {
+
+fn encode_header(payload_length: u64, hash: &[u8], record: RecordType) -> [u8; RECORD_HEADER_LEN] {
     let mut header = [0u8; RECORD_HEADER_LEN];
 
     header[0] = FORMAT_VERSION;
@@ -98,44 +128,58 @@ fn encode_mainfest_header(
 pub struct ChunkWriter;
 pub struct ObjectWriter;
 
+impl WriterRole for ChunkWriter {
+    type Index = ChunkIndex;
+    type Command = ChunkCommand;
+    const FILE_PREFIX: &'static str = "chunk";
+}
+
+impl WriterRole for ObjectWriter {
+    type Index = ObjectIndex;
+    type Command = ManifestCommand;
+    const FILE_PREFIX: &'static str = "manifest";
+}
+
 pub trait SegmentIo: AsyncWrite + Unpin + Sized + Send {
     fn open(
         data_dir: Option<&Path>,
+        prefix: &str,
         writer_id: u32,
         segment_id: u32,
-    ) -> impl Future<Output = io::Result<Self>> + Send;
-    fn sync(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+    ) -> impl Future<Output = Result<Self, StorageError>> + Send;
+    fn sync(&mut self) -> impl Future<Output = Result<(), StorageError>> + Send;
 }
 
-pub struct WriterActor<S, F: AsyncWrite + Unpin> {
+pub struct WriterActor<R: WriterRole, F: AsyncWrite + Unpin> {
     id: u32,
-    rx: mpsc::Receiver<WriterCommand>,
-    index: MemTable,
+    rx: mpsc::Receiver<R::Command>,
+    index: R::Index,
     state: WriterState,
     data_dir: Option<PathBuf>,
     file: PackFile<F>,
-    _state: PhantomData<S>,
+    _role: PhantomData<R>,
 }
 
-impl<S, F: SegmentIo> WriterActor<S, F> {
+impl<R: WriterRole, F: SegmentIo> WriterActor<R, F> {
     pub async fn new(
         id: u32,
-        rx: mpsc::Receiver<WriterCommand>,
+        rx: mpsc::Receiver<R::Command>,
         data_dir: Option<PathBuf>,
-    ) -> io::Result<Self> {
-        let writer = F::open(data_dir.as_deref(), id, 0).await?;
+        index: R::Index,
+    ) -> Result<Self, StorageError> {
+        let writer = F::open(data_dir.as_deref(), R::FILE_PREFIX, id, 0).await?;
         Ok(Self {
             id,
             rx,
-            index: MemTable::new(),
+            index,
             state: WriterState::Ready,
             data_dir,
             file: PackFile::new(writer, id),
-            _state: PhantomData,
+            _role: PhantomData,
         })
     }
 
-    async fn write(&mut self, header: &[u8], data: &[u8]) -> io::Result<DiskPointer> {
+    async fn write(&mut self, header: &[u8], data: &[u8]) -> Result<DiskPointer, StorageError> {
         if self.file.size + header.len() + data.len() > SEGMENT_SIZE {
             self.rotate_pack().await?;
         }
@@ -149,17 +193,25 @@ impl<S, F: SegmentIo> WriterActor<S, F> {
         })
     }
 
-    async fn rotate_pack(&mut self) -> io::Result<()> {
+    async fn rotate_pack(&mut self) -> Result<(), StorageError> {
         self.state = WriterState::Rotating;
 
         if let Err(e) = self.file.pack.flush().await.and_then(|_| Ok(())) {
             self.state = WriterState::Failed;
-            return Err(e);
+            return Err(StorageError::Io(e));
         }
         self.file.pack.sync().await?;
 
         let next_segment_id = self.file.segment_id + 1;
-        match F::open(self.data_dir.as_deref(), self.id, next_segment_id).await {
+
+        match F::open(
+            self.data_dir.as_deref(),
+            R::FILE_PREFIX,
+            self.id,
+            next_segment_id,
+        )
+        .await
+        {
             Ok(next_writer) => {
                 self.file.reset_segment(next_writer, next_segment_id);
                 self.state = WriterState::Ready;
@@ -174,46 +226,62 @@ impl<S, F: SegmentIo> WriterActor<S, F> {
 }
 
 impl<F: SegmentIo> WriterActor<ChunkWriter, F> {
-    pub async fn receive_chunk(&mut self) {
-        while let Some(command) = self.rx.recv().await {
-            match command {
-                WriterCommand::PutChunk { chunk, reply } => {
-                    let header = encode_mainfest_header(
-                        chunk.key.length as u64,
-                        &chunk.key.hash,
-                        RecordType::Chunk,
-                    );
+    pub async fn run(&mut self) {
+        while let Some(cmd) = self.rx.recv().await {
+            match cmd {
+                ChunkCommand::PutChunk { chunk, reply } => {
+                    let exists = self.index.read().unwrap().contains_key(&chunk.key);
+
+                    if exists {
+                        let _ = reply.send(Ok(()));
+                        continue;
+                    }
+
+                    let header =
+                        encode_header(chunk.key.length as u64, &chunk.key.hash, RecordType::Chunk);
+
+                    let res = match self.write(&header, &chunk.chunk).await {
+                        Ok(dp) => {
+                            self.index.write().unwrap().insert(chunk.key, dp);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    };
+
+                    let _ = reply.send(res);
                 }
-                WriterCommand::Shutdown { reply } => break,
-                _ => {}
+
+                ChunkCommand::Sync { reply } => {
+                    let _ = reply.send(self.file.pack.sync().await);
+                }
+                ChunkCommand::Shutdown { reply } => {
+                    let _ = reply.send(self.file.pack.sync().await);
+                    self.state = WriterState::Stopped;
+                    break;
+                }
             }
         }
     }
 }
 
 impl<F: SegmentIo> WriterActor<ObjectWriter, F> {
-    pub async fn receive_manifest(&mut self) {
-        while let Some(command) = self.rx.recv().await {
-            match command {
-                WriterCommand::PutManifest { object, reply } => {
-                    let object_hash = &object.manifest.checksum;
-                    let data = postcard::to_stdvec(&object).unwrap();
-                    let header = encode_mainfest_header(
-                        data.len() as u64,
-                        object_hash,
-                        RecordType::ObjectManifest,
-                    );
-                    let res = self.write(&header, &data).await;
-                    self.index
-                        .object_index
-                        .insert(object.key, Entry::Ptr(res.unwrap()))
-                        .unwrap();
+    pub async fn run(&mut self) {
+        while let Some(cmd) = self.rx.recv().await {
+            match cmd {
+                ManifestCommand::PutManifest { object, reply } => {
+                    // self.index is concretely ObjectIndex
+                    // Serialize, hash serialized bytes for header, self.write(), insert Entry::Ptr(dp)
                 }
-                WriterCommand::Sync { reply } => {
+                ManifestCommand::PutTombstone { tombstone, reply } => { /* ... */ }
+
+                ManifestCommand::Sync { reply } => {
                     let _ = reply.send(self.file.pack.sync().await);
                 }
-                WriterCommand::PutTombstone { tombstone, reply } => {}
-                _ => {}
+                ManifestCommand::Shutdown { reply } => {
+                    let _ = reply.send(self.file.pack.sync().await);
+                    self.state = WriterState::Stopped;
+                    break;
+                }
             }
         }
     }
