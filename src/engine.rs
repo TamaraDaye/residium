@@ -2,7 +2,7 @@
 use crate::chunker::Chunker;
 use crate::errors::StorageError;
 use crate::storage::{Chunk, ChunkKey, DiskPointer, Object, ObjectKey, ObjectMetadata, Tombstone};
-use crate::writer::{ChunkCommand, ChunkWriter, ObjectWriter, WriterCommand, WriterRole};
+use crate::writer::{ChunkCommand, ChunkWriter, ObjectWriter, ManifestCommand, WriterRole};
 
 use std::io::Error;
 use std::{

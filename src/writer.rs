@@ -1,7 +1,8 @@
 #![allow(unused)]
+
 use crate::storage::{
-    Chunk, ChunkKey, DiskPointer, Entry, MemTable, Object, ObjectKey, ObjectManifest, PackFile,
-    RecordHeader, RecordType, Tombstone,
+    Chunk, ChunkKey, DiskPointer, Entry, Object, ObjectKey, ObjectManifest, PackFile,
+    RecordHeader, RecordType, Tombstone, ChunkIndex, ObjectIndex
 };
 
 use crate::errors::StorageError;
@@ -17,12 +18,11 @@ use tokio::sync::{mpsc, oneshot};
 //TODO: implement chunk writer functionality and create a status variable to decalre success on install and should reply object manifest for creation
 //of objects
 
+//TODO: settle on format to write the manifests in the packfiles and also serialization and deserialization of data is huge i guess
+
 const RECORD_HEADER_LEN: usize = 42;
 const FORMAT_VERSION: u8 = 1;
 const SEGMENT_SIZE: usize = 512 << 20; //512mb per chunk file
-
-pub type ChunkIndex = Arc<RwLock<HashMap<ChunkKey, DiskPointer>>>;
-pub type ObjectIndex = Arc<RwLock<HashMap<ObjectKey, Entry>>>;
 
 impl SegmentIo for File {
     async fn open(
@@ -271,7 +271,13 @@ impl<F: SegmentIo> WriterActor<ObjectWriter, F> {
                 ManifestCommand::PutManifest { object, reply } => {
                     // self.index is concretely ObjectIndex
                     // Serialize, hash serialized bytes for header, self.write(), insert Entry::Ptr(dp)
+
+                    let mut index = self.index.write().unwrap();
+
+
+                    let record_header = RecordHeader
                 }
+                
                 ManifestCommand::PutTombstone { tombstone, reply } => { /* ... */ }
 
                 ManifestCommand::Sync { reply } => {

@@ -2,33 +2,19 @@
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::sync::RwLock;
-use std::{collections::BTreeMap, io};
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 pub enum Entry {
-    Tombstone(Tombstone),
+    Tombstone {
+        key: ObjectKey,
+        deletion_time: u64,
+        version: u64,
+    },
+
     Ptr(DiskPointer),
-}
-
-pub struct MemTable {
-    pub chunk_index: BTreeMap<ChunkKey, DiskPointer>,
-    pub object_index: BTreeMap<ObjectKey, Entry>,
-    pub chunk_index_size: usize,
-    pub object_index_size: usize,
-}
-
-impl MemTable {
-    pub fn new() -> Self {
-        let chunk_index: BTreeMap<ChunkKey, DiskPointer> = BTreeMap::new();
-        let object_index: BTreeMap<ObjectKey, Entry> = BTreeMap::new();
-        Self {
-            chunk_index,
-            object_index,
-            chunk_index_size: 0,
-            object_index_size: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,9 +25,12 @@ pub struct RecordHeader {
     pub hash: [u8; 32],
 }
 
+pub type ChunkIndex = Arc<RwLock<HashMap<ChunkKey, DiskPointer>>>;
+pub type ObjectIndex = Arc<RwLock<HashMap<ObjectKey, Entry>>>;
+
 impl RecordHeader {}
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Hash)]
 pub struct ObjectKey(String);
 
 impl ObjectKey {
@@ -141,13 +130,6 @@ pub struct DiskPointer {
     pub offset: u64,
     pub record_size: u64,
     pub writer_id: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Tombstone {
-    pub key: ObjectKey,
-    pub deletion_time: u64,
-    pub version: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Hash)]
