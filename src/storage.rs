@@ -1,170 +1,226 @@
 #![allow(unused)]
 
+use crate::errors::StorageError;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-pub enum Entry {
-    Tombstone {
-        key: ObjectKey,
-        deletion_time: u64,
-        version: u64,
-    },
+pub const RECORD_HEADER_LEN: usize = 42;
+pub const FORMAT_VERSION: u8 = 1;
 
-    Ptr(DiskPointer),
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordType {
+    Chunk = 1,
+    Manifest = 2,
+    Tombstone = 3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Entry {
+    Tomb(Tombstone),
+    Live { ptr: DiskPointer, version: u64 },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordHeader {
-    pub format_version: u8,
+    pub version: u8,
     pub record_type: RecordType,
-    pub payload_length: u64,
+    pub payload_len: u64,
     pub hash: [u8; 32],
 }
 
-pub type ChunkIndex = Arc<RwLock<HashMap<ChunkKey, DiskPointer>>>;
-pub type ObjectIndex = Arc<RwLock<HashMap<ObjectKey, Entry>>>;
-
-impl RecordHeader {}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Hash)]
-pub struct ObjectKey(String);
-
-impl ObjectKey {
-    pub fn new(key: impl Into<String>) -> Self {
-        Self(key.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Object {
-    pub key: ObjectKey,
-    pub chunks: Vec<ChunkKey>,
-    pub manifest: ObjectManifest,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ObjectMetadata {
-    pub content_type: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ObjectManifest {
-    pub content_type: Option<String>,
-    pub creation_time: u64,
-    pub object_size: u64,
-    pub checksum: [u8; 32],
-}
-
-impl Object {
-    pub fn from_upload(
-        key: ObjectKey,
-        chunks: Vec<ChunkKey>,
-        metadata: ObjectMetadata,
-        object_size: u64,
-        checksum: [u8; 32],
-        creation_time: u64,
-    ) -> Self {
-        Self {
-            key,
-            chunks,
-            manifest: ObjectManifest {
-                content_type: metadata.content_type,
-                creation_time,
-                object_size,
-                checksum,
-            },
-        }
-    }
-}
-pub struct PackFile<F: AsyncWrite + Unpin> {
-    pub pack: F,
-    pub segment_id: u32,
-    pub offset: usize,
-    pub size: usize,
-    pub writer_id: u32,
-}
-
-impl<F: AsyncWrite + Unpin> PackFile<F> {
-    pub fn new(writer: F, writer_id: u32) -> Self {
-        Self {
-            pack: writer,
-            segment_id: 0,
-            offset: 0,
-            size: 0,
-            writer_id,
-        }
-    }
-
-    pub async fn write_data(&mut self, data: &[u8]) -> io::Result<DiskPointer> {
-        let dp = DiskPointer {
-            segment_id: self.segment_id,
-            offset: self.offset as u64,
-            record_size: data.len() as u64,
-            writer_id: self.writer_id,
-        };
-
-        self.pack.write_all(data).await?;
-        self.offset += data.len();
-        self.size += data.len();
-
-        Ok(dp)
-    }
-
-    pub fn reset_segment(&mut self, next_writer: F, next_segment_id: u32) {
-        self.pack = next_writer;
-        self.segment_id = next_segment_id;
-        self.offset = 0;
-        self.size = 0;
-    }
-}
-pub struct DiskPointer {
-    pub segment_id: u32,
-    pub offset: u64,
-    pub record_size: u64,
-    pub writer_id: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct ChunkKey {
     pub hash: [u8; 32],
     pub length: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum RecordType {
-    Chunk = 1,
-    ObjectManifest = 2,
-    Tombstone = 3,
-}
-#[derive(Serialize, Deserialize)]
-pub struct Chunk {
-    pub key: ChunkKey,
-    pub chunk: Vec<u8>,
-}
 
-impl Chunk {
-    pub fn new(bytes: Bytes) -> Self {
-        let key = ChunkKey::new(&bytes);
+impl ChunkKey {
+    pub fn new(bytes: &Bytes) -> Self {
+        let hash = blake3::hash(bytes).as_bytes().to_owned();
         Self {
-            key,
-            chunk: bytes.to_vec(),
+            hash, 
+            length: bytes.len()
         }
     }
 }
 
-impl ChunkKey {
-    pub fn new(chunk: &Bytes) -> Self {
-        let hash = *blake3::hash(&chunk).as_bytes();
-        let length = chunk.len();
-        Self { hash, length }
+pub struct Chunk {
+    pub key: ChunkKey,
+    pub data: Bytes,
+}
+
+
+impl Chunk {
+    pub fn new(data: Bytes) -> Self {
+        Self {
+            key: ChunkKey::new(&data), 
+            data
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+pub struct ObjectKey(pub String);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Manifest {
+    pub key: ObjectKey,
+    pub chunks: Vec<ChunkKey>,
+    pub content_type: Option<String>,
+    pub object_size: u64,
+    pub checksum: [u8; 32],
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ObjectMeta {
+    pub content_type: String, 
+    pub size: u64,
+    pub checksum: [u8; 32], 
+    pub created_at: u64
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Copy)]
+pub struct Tombstone {
+    pub segment_id: u32,
+    pub deleted_at: u64,
+    version: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TombstoneRecord {
+    pub key: ObjectKey,
+    pub tombstone: Tombstone,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DiskPointer {
+    pub writer_id: u32,
+    pub segment_id: u32,
+    pub offset: u64,
+    pub record_size: u64,
+}
+
+pub struct PackFile<F: AsyncWrite + Unpin> {
+    pub pack: F,
+    pub writer_id: u32,
+    pub segment_id: u32,
+    pub offset: u64,
+}
+
+impl<F: AsyncWrite + Unpin> PackFile<F> {
+    pub fn new(pack: F, writer_id: u32) -> Self {
+        Self {
+            pack,
+            writer_id,
+            segment_id: 0,
+            offset: 0,
+        }
+    }
+
+    pub async fn write_record(
+        &mut self,
+        header: &RecordHeader,
+        payload: &[u8],
+    ) -> Result<DiskPointer, StorageError> {
+        let start_offset = self.offset;
+        let record_size = (RECORD_HEADER_LEN + payload.len()) as u64;
+
+        self.pack.write_all(&header.encode()).await?;
+        self.pack.write_all(payload).await?;
+        self.offset += record_size;
+
+        Ok(DiskPointer {
+            writer_id: self.writer_id,
+            segment_id: self.segment_id,
+            offset: start_offset,
+            record_size,
+        })
+    }
+
+    pub fn reset_segment(&mut self, next_pack: F, next_segment_id: u32) {
+        self.pack = next_pack;
+        self.segment_id = next_segment_id;
+        self.offset = 0;
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ChunkIndex(Arc<RwLock<HashMap<ChunkKey, DiskPointer>>>);
+
+impl ChunkIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &ChunkKey) -> Option<DiskPointer> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .copied()
+    }
+
+    pub fn contains(&self, key: &ChunkKey) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(key)
+    }
+
+    pub(crate) fn insert(&self, key: ChunkKey, ptr: DiskPointer) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, ptr);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ObjectIndex(Arc<RwLock<BTreeMap<ObjectKey, Entry>>>);
+
+impl ObjectIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &ObjectKey) -> Option<Entry> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .copied()
+    }
+
+    // pub fn list_prefix(&self, prefix: &str, limit: usize) -> Vec<ObjectKey> {
+    //     let start = ObjectKey::new(prefix);
+    //     self.0
+    //         .read()
+    //         .unwrap_or_else(PoisonError::into_inner)
+    //         .range(start..)
+    //         .take_while(|(k, _)| k.as_str().starts_with(prefix))
+    //         .take(limit)
+    //         .map(|(k, _)| k.clone())
+    //         .collect()
+    // }
+
+    pub(crate) fn insert(&self, key: ObjectKey, entry: Entry) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, entry);
+    }
+
+    pub(crate) fn remove(&self, key: &ObjectKey) -> Option<Entry> {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key)
     }
 }

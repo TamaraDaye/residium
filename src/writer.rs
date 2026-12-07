@@ -1,8 +1,7 @@
 #![allow(unused)]
 
 use crate::storage::{
-    Chunk, ChunkKey, DiskPointer, Entry, Object, ObjectKey, ObjectManifest, PackFile,
-    RecordHeader, RecordType, Tombstone, ChunkIndex, ObjectIndex
+    Chunk, ChunkIndex, ChunkKey, DiskPointer, Entry, Object, ObjectIndex, ObjectKey, ObjectManifest, PackFile, RecordHeader, RecordType, Tombstone
 };
 
 use crate::errors::StorageError;
@@ -17,8 +16,9 @@ use tokio::sync::{mpsc, oneshot};
 
 //TODO: implement chunk writer functionality and create a status variable to decalre success on install and should reply object manifest for creation
 //of objects
-
 //TODO: settle on format to write the manifests in the packfiles and also serialization and deserialization of data is huge i guess
+//TODO: also should do some clean up 
+//TODO: Tests tests tests tests tests !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 const RECORD_HEADER_LEN: usize = 42;
 const FORMAT_VERSION: u8 = 1;
@@ -127,6 +127,14 @@ fn encode_header(payload_length: u64, hash: &[u8], record: RecordType) -> [u8; R
 
 pub struct ChunkWriter;
 pub struct ObjectWriter;
+
+
+pub fn encode_object_manifest_header(object: &Object) -> Vec<u8> {
+    let manifest = Vec::new();
+
+
+    manifest
+}
 
 impl WriterRole for ChunkWriter {
     type Index = ChunkIndex;
@@ -272,10 +280,6 @@ impl<F: SegmentIo> WriterActor<ObjectWriter, F> {
                     // self.index is concretely ObjectIndex
                     // Serialize, hash serialized bytes for header, self.write(), insert Entry::Ptr(dp)
 
-                    let mut index = self.index.write().unwrap();
-
-
-                    let record_header = RecordHeader
                 }
                 
                 ManifestCommand::PutTombstone { tombstone, reply } => { /* ... */ }

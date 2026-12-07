@@ -7,6 +7,8 @@ use tokio::{
     sync::mpsc,
 };
 
+use crate::errors::StorageError;
+
 const MIN_CHUNK: usize = 1 << 18; // 256 KiB
 const INITIAL_CHUNK_CAPACITY: usize = 1 << 20; // 1 MiB
 const MAX_CHUNK: usize = 4 << 20; // 4 MiB
@@ -56,7 +58,7 @@ impl Chunker {
         self.fingerprint & MASK == 0
     }
 
-    pub async fn chunk<R>(&mut self, reader: &mut R) -> io::Result<()>
+    pub async fn chunk<R>(&mut self, reader: &mut R) -> Result<(), StorageError>
     where
         R: AsyncRead + Unpin,
     {
@@ -86,7 +88,7 @@ impl Chunker {
                     self.fingerprint = 0;
 
                     self.tx.send(completed).await.map_err(|_| {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "chunk consumer closed")
+                       StorageError::ReceiverClosed 
                     })?;
                 }
             }
@@ -100,18 +102,18 @@ impl Chunker {
             self.tx
                 .send(completed)
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "chunk consumer closed"))?;
+                .map_err(|_| StorageError::ReceiverClosed)?;
         }
 
         Ok(())
     }
 }
 
-pub async fn read_bytes<R>(buffer: &mut BytesMut, reader: &mut R) -> io::Result<usize>
+pub async fn read_bytes<R>(buffer: &mut BytesMut, reader: &mut R) -> Result<usize, StorageError>
 where
     R: AsyncRead + Unpin,
 {
-    reader.read_buf(buffer).await
+    reader.read_buf(buffer).await.map_err(StorageError::Io)
 }
 
 #[cfg(test)]

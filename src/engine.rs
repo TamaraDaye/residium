@@ -1,8 +1,8 @@
 #![allow(unused)]
 use crate::chunker::Chunker;
 use crate::errors::StorageError;
-use crate::storage::{Chunk, ChunkKey, DiskPointer, Object, ObjectKey, ObjectMetadata, Tombstone};
-use crate::writer::{ChunkCommand, ChunkWriter, ObjectWriter, ManifestCommand, WriterRole};
+use crate::storage::{Chunk, ChunkKey, DiskPointer, ObjectKey, ObjectMeta, Tombstone};
+use crate::writer::{ChunkCommand, ChunkWriter, ManifestCommand, ObjectWriter, WriterRole};
 
 use std::io::Error;
 use std::{
@@ -24,56 +24,57 @@ pub enum HashType {
     Chunk,
 }
 
+pub struct UploadSession {}
+
+pub struct ObjectUpload<R> {
+    pub key: ObjectKey,
+    pub body: R,
+    pub content_type: Option<String>,
+    pub expected_size: Option<u64>,
+}
+
 pub struct Engine {
     chunk_writers: Vec<WriteHandle<ChunkWriter>>,
     manifest_writers: Vec<WriteHandle<ObjectWriter>>,
 }
 
-pub struct ObjectUpload<R> {
-    pub key: ObjectKey,
-    pub metadata: ObjectMetadata,
-    pub expected_size: Option<u64>,
-    pub body: R,
+async fn chunk<R: AsyncRead + Unpin>(
+    size: Option<u64>,
+    mut body: R,
+    chunker: &mut Chunker,
+) -> Result<(), StorageError> {
+    if let Some(size) = size {
+        let mut bounded_body = (&mut body).take(size);
+        chunker.chunk(&mut bounded_body).await;
+        if bounded_body.limit() != 0 {
+            return Err(StorageError::SizeMismatch);
+        }
+        Ok(())
+    } else {
+        chunker.chunk(&mut body).await
+    }
 }
 
 impl Engine {
-    pub async fn store_object<R>(&self, upload: ObjectUpload<R>) -> io::Result<()>
+    pub async fn store_object<R>(&self, upload: ObjectUpload<R>) -> Result<(), StorageError>
     where
         R: AsyncRead + Unpin,
     {
         if self.chunk_writers.is_empty() || self.manifest_writers.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "no storage writers configured",
-            ));
+            return Err(StorageError::NoWriters);
         }
 
         let ObjectUpload {
             key,
-            metadata,
             expected_size,
+            content_type,
             mut body,
         } = upload;
 
         let (tx, mut rx) = mpsc::channel(CHUNK_QUEUE_CAPACITY);
-        let chunker = Chunker::new(tx);
+        let mut chunker = Chunker::new(tx);
 
-        let chunking = async move {
-            let mut chunker = chunker;
-            if let Some(expected_size) = expected_size {
-                let mut bounded_body = (&mut body).take(expected_size);
-                chunker.chunk(&mut bounded_body).await?;
-                if bounded_body.limit() != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "object body ended before its declared size",
-                    ));
-                }
-                Ok(())
-            } else {
-                chunker.chunk(&mut body).await
-            }
-        };
+        let chunking = async move {};
 
         let writing = async {
             let mut chunk_keys = Vec::new();
@@ -82,9 +83,10 @@ impl Engine {
             let mut touched_writers = vec![false; self.chunk_writers.len()];
 
             while let Some(bytes) = rx.recv().await {
-                object_size = object_size.checked_add(bytes.len() as u64).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "object too large")
-                })?;
+                object_size = object_size
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| StorageError::InvalidData)?;
+
                 checksum.update(&bytes);
 
                 let chunk = Chunk::new(bytes);
@@ -96,7 +98,7 @@ impl Engine {
                 chunk_keys.push(chunk_key);
             }
 
-            Ok::<_, io::Error>((
+            Ok::<_, StorageError>((
                 chunk_keys,
                 object_size,
                 *checksum.finalize().as_bytes(),
@@ -135,18 +137,10 @@ impl Engine {
             .duration_since(UNIX_EPOCH)
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?
             .as_millis() as u64;
-        let object = Object::from_upload(
-            key.clone(),
-            chunk_keys,
-            metadata,
-            object_size,
-            checksum,
-            creation_time,
-        );
 
-        let key = blake3::hash(key.as_str().as_bytes());
+        // let key = blake3::hash(key.as_str().as_bytes());
 
-        let manifest_writer = self.writer_for_hash(key.as_bytes(), HashType::Object);
+        // let manifest_writer = self.writer_for_hash(key.as_bytes(), HashType::Object);
 
         Ok(())
     }
@@ -179,8 +173,11 @@ pub struct WriteHandle<R: WriterRole> {
     pub index: R::Index,
 }
 
-impl WriteHandle <ChunkWriter> {
-    pub async fn send_chunk(&self, chunk: Chunk) -> Result<oneshot::Receiver<Result<(), StorageError>>, StorageError> {
+impl WriteHandle<ChunkWriter> {
+    pub async fn send_chunk(
+        &self,
+        chunk: Chunk,
+    ) -> Result<oneshot::Receiver<Result<(), StorageError>>, StorageError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ChunkCommand::PutChunk {
@@ -191,7 +188,6 @@ impl WriteHandle <ChunkWriter> {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer is closed"))?;
         Ok(reply_rx)
     }
-
 
     pub async fn sync(&self) -> io::Result<oneshot::Receiver<io::Result<()>>> {
         let (reply_tx, reply_rx) = oneshot::channel();

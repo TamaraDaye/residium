@@ -16,14 +16,23 @@ pub enum StorageError {
     #[error("corrupted record on disk")]
     CorruptedData(Box<CorruptionInfo>),
 
-    #[error("invalid or truncated record header")]
+    #[error("Truncated record header")]
     InvalidRecord,
 
-    #[error("writer actor channel closed")]
+    #[error("writer channel closed")]
     WriterClosed,
 
     #[error("no storage writers configured")]
     NoWriters,
+
+    #[error("Receiver channel closed")]
+    ReceiverClosed,
+
+    #[error("Invalid Data Object too large")]
+    InvalidData,
+
+    #[error("Size mismatch for object")]
+    SizeMismatch
 }
 
 #[derive(Debug)]
