@@ -3,7 +3,7 @@ use crate::chunker::Chunker;
 use crate::errors::StorageError;
 use crate::storage::{
     Chunk, ChunkIndex, ChunkKey, DiskPointer, Manifest, ManifestBuilder, ObjectIndex, ObjectKey,
-    ObjectMeta, Tombstone,
+    ObjectMeta, Tombstone, RecordHeader
 };
 use crate::writer::{ChunkCommand, ChunkWriter, ManifestCommand, ObjectWriter, WriterRole};
 use blake3::Hasher;
@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::try_join;
+use async_channel::bounded; 
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -32,7 +33,6 @@ pub struct Engine {
 pub struct ChunkStore {
     receiver: mpsc::Receiver<ChunkCommand>,
     index: ChunkIndex,
-    chunk_writers: Vec<WriteHandle<ChunkWriter>>,
 }
 
 
@@ -51,7 +51,6 @@ impl ObjectStore {
 pub struct ObjectStore {
     receiver: mpsc::Receiver<ManifestCommand>,
     index: ObjectIndex,
-    writers: Vec<WriteHandle<ObjectWriter>>,
 }
 
 pub struct UploadSession<R> {
@@ -77,7 +76,7 @@ async fn produce_chunks<R: AsyncRead + Unpin>(
 ) -> Result<(), StorageError> {
     if let Some(size) = expected_size {
         let mut bounded_body = (&mut body).take(size);
-        chunker.chunk(&mut bounded_body).await;
+        chunker.chunk(&mut bounded_body).await?;
         if bounded_body.limit() != 0 {
             return Err(StorageError::SizeMismatch);
         }
@@ -217,51 +216,4 @@ impl Engine {
     async fn get_object() {}
     async fn delete_object() {}
     async fn head_object() {}
-}
-
-
-#[derive(Clone)]
-pub struct WriteHandle<R: WriterRole> {
-    tx: mpsc::Sender<R::Command>,
-}
-
-impl WriteHandle<ChunkWriter> {
-    pub async fn send_chunk(
-        &self,
-        chunk: Chunk,
-    ) -> Result<oneshot::Receiver<Result<(), StorageError>>, StorageError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ChunkCommand::PutChunk {
-                chunk,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer is closed"))?;
-        Ok(reply_rx)
-    }
-
-    pub async fn sync(&self) -> io::Result<oneshot::Receiver<io::Result<()>>> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriterCommand::Sync { reply: reply_tx })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer is closed"))?;
-
-        Ok(reply_rx)
-    }
-}
-
-impl WriteHandle<ObjectWriter> {
-    pub async fn put_manifest(&self, object: Object) -> io::Result<()> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriterCommand::PutManifest {
-                object,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer is closed"))?;
-        Ok(())
-    }
 }

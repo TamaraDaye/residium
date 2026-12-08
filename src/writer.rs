@@ -21,49 +21,6 @@ use tokio::sync::{mpsc, oneshot};
 //TODO: also should do some clean up
 //TODO: Tests tests tests tests tests !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-const RECORD_HEADER_LEN: usize = 42;
-const FORMAT_VERSION: u8 = 1;
-const SEGMENT_SIZE: usize = 512 << 20; //512mb per chunk file
-
-impl SegmentIo for File {
-    async fn open(
-        data_dir: Option<&Path>,
-        prefix: &str,
-        writer_id: u32,
-        segment_id: u32,
-    ) -> Result<Self, StorageError> {
-        let dir = data_dir.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "missing data_dir for disk file",
-            )
-        })?;
-        let path = dir.join(format!("writer_{writer_id}_{segment_id}.pack"));
-
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(true)
-            .open(path)
-            .await
-            .map_err(StorageError::Io)
-    }
-
-    async fn sync(&mut self) -> Result<(), StorageError> {
-        self.sync_data().await.map_err(StorageError::Io)
-    }
-}
-
-// impl SegmentIo for io::Cursor<Vec<u8>> {
-//     async fn open(_dir: Option<&Path>, _writer_id: u32, _segment_id: u32) -> io::Result<Self> {
-//         Ok(io::Cursor::new(Vec::new()))
-//     }
-
-//     async fn sync(&mut self) -> io::Result<()> {
-//         Ok(())
-//     }
-// }
-//
 
 pub enum ChunkCommand {
     PutChunk {
@@ -127,17 +84,7 @@ impl WriterRole for ObjectWriter {
     const FILE_PREFIX: &'static str = "manifest";
 }
 
-pub trait SegmentIo: AsyncWrite + Unpin + Sized + Send {
-    fn open(
-        data_dir: Option<&Path>,
-        prefix: &str,
-        writer_id: u32,
-        segment_id: u32,
-    ) -> impl Future<Output = Result<Self, StorageError>> + Send;
-    fn sync(&mut self) -> impl Future<Output = Result<(), StorageError>> + Send;
-}
-
-pub struct WriterActor<R: WriterRole, F: AsyncWrite + Unpin> {
+pub struct Writer<R: WriterRole, F: AsyncWrite + Unpin> {
     id: u32,
     rx: mpsc::Receiver<R::Command>,
     index: R::Index,
@@ -147,7 +94,7 @@ pub struct WriterActor<R: WriterRole, F: AsyncWrite + Unpin> {
     _role: PhantomData<R>,
 }
 
-impl<R: WriterRole, F: SegmentIo> WriterActor<R, F> {
+impl<R: WriterRole, F: SegmentIo> Writer<R, F> {
     pub async fn new(
         id: u32,
         rx: mpsc::Receiver<R::Command>,
@@ -165,7 +112,6 @@ impl<R: WriterRole, F: SegmentIo> WriterActor<R, F> {
             _role: PhantomData,
         })
     }
-
 
     async fn rotate_pack(&mut self) -> Result<(), StorageError> {
         self.state = WriterState::Rotating;
@@ -199,7 +145,7 @@ impl<R: WriterRole, F: SegmentIo> WriterActor<R, F> {
     }
 }
 
-impl<F: SegmentIo> WriterActor<ChunkWriter, F> {
+impl<F: SegmentIo> Writer<ChunkWriter, F> {
     pub async fn run(&mut self) {
         while let Some(cmd) = self.rx.recv().await {
             match cmd {
