@@ -1,12 +1,15 @@
 #![allow(unused)]
 
 use crate::errors::StorageError;
+use blake3;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use postcard;
 
 pub const RECORD_HEADER_LEN: usize = 42;
 pub const FORMAT_VERSION: u8 = 1;
@@ -17,73 +20,6 @@ pub enum RecordType {
     Chunk = 1,
     Manifest = 2,
     Tombstone = 3,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Entry {
-    Tomb(Tombstone),
-    Live { ptr: DiskPointer, version: u64 },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecordHeader {
-    pub version: u8,
-    pub record_type: RecordType,
-    pub payload_len: u64,
-    pub hash: [u8; 32],
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub struct ChunkKey {
-    pub hash: [u8; 32],
-    pub length: usize,
-}
-
-
-impl ChunkKey {
-    pub fn new(bytes: &Bytes) -> Self {
-        let hash = blake3::hash(bytes).as_bytes().to_owned();
-        Self {
-            hash, 
-            length: bytes.len()
-        }
-    }
-}
-
-pub struct Chunk {
-    pub key: ChunkKey,
-    pub data: Bytes,
-}
-
-
-impl Chunk {
-    pub fn new(data: Bytes) -> Self {
-        Self {
-            key: ChunkKey::new(&data), 
-            data
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
-pub struct ObjectKey(pub String);
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Manifest {
-    pub key: ObjectKey,
-    pub chunks: Vec<ChunkKey>,
-    pub content_type: Option<String>,
-    pub object_size: u64,
-    pub checksum: [u8; 32],
-    pub created_at: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ObjectMeta {
-    pub content_type: String, 
-    pub size: u64,
-    pub checksum: [u8; 32], 
-    pub created_at: u64
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Copy)]
@@ -105,6 +41,167 @@ pub struct DiskPointer {
     pub segment_id: u32,
     pub offset: u64,
     pub record_size: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Entry {
+    Tomb(Tombstone),
+    Live { ptr: DiskPointer, version: u64 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordHeader {
+    pub version: u8,
+    pub record_type: RecordType,
+    pub payload_len: u64,
+    pub hash: [u8; 32],
+}
+
+impl RecordHeader {
+    pub fn new(record_type: RecordType, payload: &[u8]) -> Result<Self, StorageError> {
+        let payload_len = u64::try_from(payload.len()).map_err(|_| StorageError::InvalidData)?;
+
+        Ok(Self {
+            version: FORMAT_VERSION,
+            record_type,
+            payload_len,
+            hash: *blake3::hash(payload).as_bytes(),
+        })
+    }
+
+    pub fn encode(&self) -> [u8; RECORD_HEADER_LEN] {
+        let mut header = [0u8; RECORD_HEADER_LEN];
+
+        header[0] = self.version;
+        header[1] = self.record_type as u8;
+
+        header[2..10].copy_from_slice(&self.payload_len.to_le_bytes());
+        header[10..42].copy_from_slice(&self.hash);
+
+        header
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ChunkKey {
+    pub hash: [u8; 32],
+    pub length: usize,
+}
+
+impl ChunkKey {
+    pub fn new(bytes: &Bytes) -> Self {
+        let hash = blake3::hash(bytes).as_bytes().to_owned();
+        Self {
+            hash,
+            length: bytes.len(),
+        }
+    }
+}
+
+pub struct Chunk {
+    pub key: ChunkKey,
+    pub data: Bytes,
+}
+
+impl Chunk {
+    pub fn new(data: Bytes) -> Self {
+        Self {
+            key: ChunkKey::new(&data),
+            data,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+pub struct ObjectKey(pub String);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Manifest {
+    pub key: ObjectKey,
+    pub chunks: Vec<ChunkKey>,
+    pub content_type: Option<String>,
+    pub object_size: u64,
+    pub checksum: [u8; 32],
+    pub created_at: u64,
+}
+
+impl Manifest {
+    pub fn serialize(&self) -> Result<Vec<u8>, StorageError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn deserialize(payload: &[u8]) -> Result<Self, StorageError> {
+        Ok(postcard::from_bytes(payload)?)
+    }
+
+    pub fn encode_record(
+        &self,
+    ) -> Result<(RecordHeader, Vec<u8>), StorageError> {
+        let payload = self.serialize()?;
+
+        let header = RecordHeader::new(
+            RecordType::Manifest,
+            &payload,
+        )?;
+
+        Ok((header, payload))
+    }
+}
+
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ObjectMeta {
+    pub content_type: String,
+    pub object_size: u64,
+    pub checksum: [u8; 32],
+    pub created_at: u64,
+}
+
+pub struct ManifestBuilder {
+    key: ObjectKey,
+    content_type: Option<String>,
+    hasher: blake3::Hasher,
+    chunks: Vec<ChunkKey>,
+    object_size: u64,
+}
+
+impl ManifestBuilder {
+    pub fn new(key: ObjectKey, content_type: Option<String>) -> Self {
+        Self {
+            key,
+            content_type,
+            hasher: blake3::Hasher::new(),
+            chunks: Vec::new(),
+            object_size: 0,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &Chunk) -> Result<(), StorageError> {
+        self.object_size = self
+            .object_size
+            .checked_add(chunk.data.len() as u64)
+            .ok_or(StorageError::InvalidData)?;
+
+        self.hasher.update(&chunk.data);
+        self.chunks.push(chunk.key);
+
+        Ok(())
+    }
+    pub fn finalize(self) -> Manifest {
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        Manifest {
+            key: self.key,
+            chunks: self.chunks,
+            content_type: self.content_type,
+            object_size: self.object_size,
+            checksum: *self.hasher.finalize().as_bytes(),
+            created_at,
+        }
+    }
 }
 
 pub struct PackFile<F: AsyncWrite + Unpin> {

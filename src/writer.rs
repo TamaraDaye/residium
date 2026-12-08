@@ -1,7 +1,8 @@
 #![allow(unused)]
 
 use crate::storage::{
-    Chunk, ChunkIndex, ChunkKey, DiskPointer, Entry, Object, ObjectIndex, ObjectKey, ObjectManifest, PackFile, RecordHeader, RecordType, Tombstone
+    Chunk, ChunkIndex, ChunkKey, DiskPointer, Entry, Manifest, ObjectIndex, ObjectKey, ObjectMeta,
+    PackFile, RecordHeader, RecordType, Tombstone,
 };
 
 use crate::errors::StorageError;
@@ -17,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 //TODO: implement chunk writer functionality and create a status variable to decalre success on install and should reply object manifest for creation
 //of objects
 //TODO: settle on format to write the manifests in the packfiles and also serialization and deserialization of data is huge i guess
-//TODO: also should do some clean up 
+//TODO: also should do some clean up
 //TODO: Tests tests tests tests tests !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 const RECORD_HEADER_LEN: usize = 42;
@@ -73,15 +74,15 @@ pub enum ChunkCommand {
     Sync {
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
-    Shutdown {
+    Abort {
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
 }
 
 pub enum ManifestCommand {
     PutManifest {
-        object: Object,
-        reply: oneshot::Sender<Result<ObjectManifest, StorageError>>,
+        manifest: Manifest,
+        reply: oneshot::Sender<Result<ObjectMeta, StorageError>>,
     },
 
     PutTombstone {
@@ -111,30 +112,8 @@ pub enum WriterState {
     Stopped,
 }
 
-fn encode_header(payload_length: u64, hash: &[u8], record: RecordType) -> [u8; RECORD_HEADER_LEN] {
-    let mut header = [0u8; RECORD_HEADER_LEN];
-
-    header[0] = FORMAT_VERSION;
-
-    header[1] = record as u8;
-
-    header[2..10].copy_from_slice(&payload_length.to_le_bytes());
-
-    header[10..].copy_from_slice(hash);
-
-    header
-}
-
 pub struct ChunkWriter;
 pub struct ObjectWriter;
-
-
-pub fn encode_object_manifest_header(object: &Object) -> Vec<u8> {
-    let manifest = Vec::new();
-
-
-    manifest
-}
 
 impl WriterRole for ChunkWriter {
     type Index = ChunkIndex;
@@ -187,19 +166,6 @@ impl<R: WriterRole, F: SegmentIo> WriterActor<R, F> {
         })
     }
 
-    async fn write(&mut self, header: &[u8], data: &[u8]) -> Result<DiskPointer, StorageError> {
-        if self.file.size + header.len() + data.len() > SEGMENT_SIZE {
-            self.rotate_pack().await?;
-        }
-
-        let start_dp = self.file.write_data(header).await?;
-        self.file.write_data(data).await?;
-
-        Ok(DiskPointer {
-            record_size: (header.len() + data.len()) as u64,
-            ..start_dp
-        })
-    }
 
     async fn rotate_pack(&mut self) -> Result<(), StorageError> {
         self.state = WriterState::Rotating;
@@ -272,27 +238,3 @@ impl<F: SegmentIo> WriterActor<ChunkWriter, F> {
     }
 }
 
-impl<F: SegmentIo> WriterActor<ObjectWriter, F> {
-    pub async fn run(&mut self) {
-        while let Some(cmd) = self.rx.recv().await {
-            match cmd {
-                ManifestCommand::PutManifest { object, reply } => {
-                    // self.index is concretely ObjectIndex
-                    // Serialize, hash serialized bytes for header, self.write(), insert Entry::Ptr(dp)
-
-                }
-                
-                ManifestCommand::PutTombstone { tombstone, reply } => { /* ... */ }
-
-                ManifestCommand::Sync { reply } => {
-                    let _ = reply.send(self.file.pack.sync().await);
-                }
-                ManifestCommand::Shutdown { reply } => {
-                    let _ = reply.send(self.file.pack.sync().await);
-                    self.state = WriterState::Stopped;
-                    break;
-                }
-            }
-        }
-    }
-}

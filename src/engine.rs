@@ -1,49 +1,81 @@
 #![allow(unused)]
 use crate::chunker::Chunker;
 use crate::errors::StorageError;
-use crate::storage::{Chunk, ChunkKey, DiskPointer, ObjectKey, ObjectMeta, Tombstone};
+use crate::storage::{
+    Chunk, ChunkIndex, ChunkKey, DiskPointer, Manifest, ManifestBuilder, ObjectIndex, ObjectKey,
+    ObjectMeta, Tombstone,
+};
 use crate::writer::{ChunkCommand, ChunkWriter, ManifestCommand, ObjectWriter, WriterRole};
+use blake3::Hasher;
+use bytes::Bytes;
+use std::io;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::try_join;
 
-use std::io::Error;
-use std::{
-    io,
-    time::{SystemTime, UNIX_EPOCH},
-};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    sync::{mpsc, oneshot},
-    try_join,
-};
+use futures::stream::{FuturesUnordered, StreamExt};
+
+const MAX_IN_FLIGHT_PUTS: usize = 16;
 
 //TODO: seperate object writer from chunk writer with queue for object manifests and introduce proper replies
 
-const CHUNK_QUEUE_CAPACITY: usize = 5;
-
-pub enum HashType {
-    Object,
-    Chunk,
-}
-
-pub struct UploadSession {}
-
-pub struct ObjectUpload<R> {
-    pub key: ObjectKey,
-    pub body: R,
-    pub content_type: Option<String>,
-    pub expected_size: Option<u64>,
-}
+const CHUNK_QUEUE_CAPACITY: usize = 16;
 
 pub struct Engine {
-    chunk_writers: Vec<WriteHandle<ChunkWriter>>,
-    manifest_writers: Vec<WriteHandle<ObjectWriter>>,
+    chunk_store: ChunkStore,
+    object_store: ObjectStore,
 }
 
-async fn chunk<R: AsyncRead + Unpin>(
-    size: Option<u64>,
+pub struct ChunkStore {
+    receiver: mpsc::Receiver<ChunkCommand>,
+    index: ChunkIndex,
+    chunk_writers: Vec<WriteHandle<ChunkWriter>>,
+}
+
+
+impl ChunkStore {
+    fn new(){}
+
+    async fn run_store(){}
+}
+
+impl ObjectStore {
+    fn new(){}
+
+    async fn run_store(){}
+}
+
+pub struct ObjectStore {
+    receiver: mpsc::Receiver<ManifestCommand>,
+    index: ObjectIndex,
+    writers: Vec<WriteHandle<ObjectWriter>>,
+}
+
+pub struct UploadSession<R> {
+    key: ObjectKey,
+    body: R,
+    expected_size: Option<u64>,
+    content_type: Option<String>,
+    chunker: Chunker,
+    chunk_receiver: mpsc::Receiver<Bytes>,
+    chunk_store: mpsc::Sender<ChunkCommand>,
+    object_store: mpsc::Sender<ManifestCommand>,
+}
+
+fn writer_for_hash(hash: &[u8; 8], writer_len: u64) -> usize {
+    let selector = u64::from_be_bytes(hash[..].try_into().unwrap());
+    (selector % writer_len) as usize
+}
+
+async fn produce_chunks<R: AsyncRead + Unpin>(
+    mut chunker: Chunker,
+    expected_size: Option<u64>,
     mut body: R,
-    chunker: &mut Chunker,
 ) -> Result<(), StorageError> {
-    if let Some(size) = size {
+    if let Some(size) = expected_size {
         let mut bounded_body = (&mut body).take(size);
         chunker.chunk(&mut bounded_body).await;
         if bounded_body.limit() != 0 {
@@ -55,122 +87,142 @@ async fn chunk<R: AsyncRead + Unpin>(
     }
 }
 
-impl Engine {
-    pub async fn store_object<R>(&self, upload: ObjectUpload<R>) -> Result<(), StorageError>
-    where
-        R: AsyncRead + Unpin,
-    {
-        if self.chunk_writers.is_empty() || self.manifest_writers.is_empty() {
-            return Err(StorageError::NoWriters);
-        }
+async fn store_chunks(
+    mut receiver: mpsc::Receiver<Bytes>,
+    store: mpsc::Sender<ChunkCommand>,
+    key: ObjectKey,
+    content_type: Option<String>,
+    expected_size: Option<u64>,
+) -> Result<Manifest, StorageError> {
+    let mut builder = ManifestBuilder::new(key, content_type);
 
-        let ObjectUpload {
+    let mut pending = FuturesUnordered::new();
+
+    while let Some(bytes) = receiver.recv().await {
+        let chunk = Chunk::new(bytes);
+
+        builder.push(&chunk)?;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+
+        store
+            .send(ChunkCommand::PutChunk {
+                chunk,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| StorageError::WriterClosed)?;
+
+        pending.push(async move { reply_rx.await.map_err(|_| StorageError::ReceiverClosed)? });
+
+        if pending.len() >= MAX_IN_FLIGHT_PUTS {
+            pending.next().await.ok_or(StorageError::ReceiverClosed)??;
+        }
+    }
+
+    while let Some(result) = pending.next().await {
+        result?;
+    }
+
+    let manifest = builder.finalize();
+
+    if let Some(expected) = expected_size {
+        if manifest.object_size != expected {
+            return Err(StorageError::SizeMismatch);
+        }
+    }
+
+    Ok(manifest)
+}
+
+async fn store_manifest(
+    store: mpsc::Sender<ManifestCommand>,
+    manifest: Manifest,
+) -> Result<ObjectMeta, StorageError> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+
+    store.send(ManifestCommand::PutManifest {
+        manifest,
+        reply: reply_tx,
+    })
+    .await
+    .map_err(|_| StorageError::WriterClosed)?;
+
+    reply_rx
+        .await
+        .map_err(|_| StorageError::ReceiverClosed)?
+}
+
+impl<R: AsyncRead + Unpin> UploadSession<R> {
+    async fn store_object(self) -> Result<ObjectMeta, StorageError> {
+        let Self {
             key,
+            body,
             expected_size,
             content_type,
-            mut body,
-        } = upload;
+            chunker,
+            chunk_receiver,
+            chunk_store,
+            object_store,
+        } = self;
 
-        let (tx, mut rx) = mpsc::channel(CHUNK_QUEUE_CAPACITY);
-        let mut chunker = Chunker::new(tx);
+        let producer = produce_chunks(chunker, expected_size, body);
 
-        let chunking = async move {};
+        let consumer = store_chunks(
+            chunk_receiver,
+            chunk_store,
+            key,
+            content_type,
+            expected_size,
+        );
+        let (_, manifest) = tokio::try_join!(producer, consumer)?;
 
-        let writing = async {
-            let mut chunk_keys = Vec::new();
-            let mut object_size = 0u64;
-            let mut checksum = blake3::Hasher::new();
-            let mut touched_writers = vec![false; self.chunk_writers.len()];
-
-            while let Some(bytes) = rx.recv().await {
-                object_size = object_size
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| StorageError::InvalidData)?;
-
-                checksum.update(&bytes);
-
-                let chunk = Chunk::new(bytes);
-                let chunk_key = chunk.key;
-                let writer_index = self.writer_for_hash(&chunk_key.hash, HashType::Chunk);
-
-                self.chunk_writers[writer_index].send_chunk(chunk).await?;
-                touched_writers[writer_index] = true;
-                chunk_keys.push(chunk_key);
-            }
-
-            Ok::<_, StorageError>((
-                chunk_keys,
-                object_size,
-                *checksum.finalize().as_bytes(),
-                touched_writers,
-            ))
-        };
-
-        let (chunking_result, writing_result) = tokio::join!(chunking, writing);
-        let (chunk_keys, object_size, checksum, touched_writers) = writing_result?;
-        chunking_result?;
-
-        if let Some(expected_size) = expected_size {
-            if object_size != expected_size {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "object size did not match its declared size",
-                ));
-            }
-        }
-
-        let mut pending_syncs = Vec::new();
-
-        for (index, touched) in touched_writers.into_iter().enumerate() {
-            if touched {
-                let rx = self.chunk_writers[index].sync().await?;
-                pending_syncs.push(rx);
-            }
-        }
-
-        for rx in pending_syncs {
-            rx.await
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer dropped"))??;
-        }
-
-        let creation_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?
-            .as_millis() as u64;
-
-        // let key = blake3::hash(key.as_str().as_bytes());
-
-        // let manifest_writer = self.writer_for_hash(key.as_bytes(), HashType::Object);
-
-        Ok(())
+        store_manifest(object_store, manifest).await
     }
+}
+
+pub struct ObjectUpload<R> {
+    pub key: ObjectKey,
+    pub body: R,
+    pub content_type: Option<String>,
+    pub expected_size: Option<u64>,
+}
+
+
+impl Engine {
+    // pub fn begin_upload<R>(&self, upload: ObjectUpload<R>) -> UploadSession<R>
+    // where
+    //     R: AsyncRead + Unpin,
+    // {
+    //     let (tx, rx) = mpsc::channel(CHUNK_QUEUE_CAPACITY);
+
+    //     UploadSession {
+    //         key: upload.key,
+    //         body: upload.body,
+    //         expected_size: upload.expected_size,
+    //         content_type: upload.content_type,
+
+    //         chunker: Chunker::new(tx),
+    //         chunk_receiver: rx,
+
+    //         chunk_store: self.chunk_store.clone(),
+    //         object_store: self.object_store.clone(),
+
+    //         manifest_builder: ManifestBuilder::new(),
+    //     }
+    // }
+    //
+    //
 
     async fn get_object() {}
     async fn delete_object() {}
     async fn head_object() {}
 }
 
-impl Engine {
-    fn writer_for_hash(&self, hash: &[u8; 32], hash_type: HashType) -> usize {
-        match hash_type {
-            HashType::Chunk => {
-                let selector =
-                    u64::from_be_bytes(hash[..8].try_into().expect("hash prefix is 8 bytes"));
-                (selector % self.chunk_writers.len() as u64) as usize
-            }
-            HashType::Object => {
-                let selector =
-                    u64::from_be_bytes(hash[..8].try_into().expect("hash prefix is 8 bytes"));
-                (selector % self.manifest_writers.len() as u64) as usize
-            }
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct WriteHandle<R: WriterRole> {
     tx: mpsc::Sender<R::Command>,
-    pub index: R::Index,
 }
 
 impl WriteHandle<ChunkWriter> {
