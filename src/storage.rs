@@ -167,7 +167,7 @@ impl Manifest {
         Ok(postcard::from_bytes(payload)?)
     }
 
-    pub fn encode_record(
+    pub fn encode(
         &self,
     ) -> Result<(RecordHeader, Vec<u8>), StorageError> {
         let payload = self.serialize()?;
