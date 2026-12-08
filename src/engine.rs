@@ -35,7 +35,6 @@ pub struct ChunkStore {
     index: ChunkIndex,
 }
 
-
 impl ChunkStore {
     fn new(){}
 

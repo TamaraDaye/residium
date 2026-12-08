@@ -5,14 +5,13 @@ use blake3;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::io::{BufWriter, Write};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use postcard;
 use std::path::{Path, PathBuf};
 use crate::errors::CorruptionInfo;
-use tokio::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions};
 
 
 pub const RECORD_HEADER_LEN: usize = 42;
@@ -28,7 +27,6 @@ pub enum RecordType {
     Tombstone = 3,
 }
 
-
 #[derive(Clone, Debug, Serialize, Deserialize, Copy)]
 pub struct Tombstone {
     pub segment_id: u32,
@@ -41,7 +39,7 @@ pub struct TombstoneRecord {
     pub key: ObjectKey,
     pub tombstone: Tombstone,
 }
-
+ 
 #[derive(Clone, Copy, Debug)]
 pub struct DiskPointer {
     pub writer_id: u32,
@@ -239,10 +237,10 @@ impl ManifestBuilder {
     }
 }
 
-pub trait PackFile: Sized {
-    async fn sync(&mut self) -> Result<(), StorageError> ;
-    async fn write_record(&mut self, header: &RecordHeader, payload: &[u8]) -> Result<DiskPointer, StorageError>;
-    async fn rotate_segment(&mut self, next_segment_id: u32) -> Result<(), StorageError>;
+pub trait PackFile: Sized + Send + 'static {
+    fn sync(&mut self) -> Result<(), StorageError> ;
+    fn write_record(&mut self, header: RecordHeader, payload: &[u8]) -> Result<DiskPointer, StorageError>;
+    fn rotate_segment(&mut self, next_segment_id: u32) -> Result<(), StorageError>;
     fn offset(&self) -> u64;
 }
 
@@ -253,16 +251,17 @@ pub struct DiskPackFile {
     writer_id: u32,
     segment_id: u32,
     offset: u64,
+    
 }
 
 impl DiskPackFile {
-    pub async fn open(
+    pub fn open(
         dir: PathBuf,
         prefix: &str,
         writer_id: u32,
         segment_id: u32,
     ) -> Result<Self, StorageError> {
-        let (file, offset) = Self::open_file(&dir, &prefix, writer_id, segment_id).await?;
+        let (file, offset) = Self::open_file(&dir, &prefix, writer_id, segment_id)?;
 
         Ok(Self {
             file: BufWriter::with_capacity(PACK_WRITE_BUFFER, file),
@@ -274,7 +273,7 @@ impl DiskPackFile {
         })
     }
 
-    async fn open_file(
+    fn open_file(
         dir: &Path,
         prefix: &str,
         writer_id: u32,
@@ -285,9 +284,9 @@ impl DiskPackFile {
             .create(true)
             .append(true)
             .read(true)
-            .open(&path)
-            .await?;
-        let offset = file.metadata().await?.len();
+            .open(&path)?;
+
+        let offset = file.metadata()?.len();
         Ok((file, offset))
     }
 }
@@ -297,16 +296,16 @@ impl PackFile for DiskPackFile {
         self.offset
     }
 
-    async fn write_record(
+    fn write_record(
         &mut self,
-        header: &RecordHeader,
+        header: RecordHeader,
         payload: &[u8],
     ) -> Result<DiskPointer, StorageError> {
         let start_offset = self.offset;
         let record_size = (RECORD_HEADER_LEN + payload.len()) as u64;
 
-        self.file.write_all(&header.encode()).await?;
-        self.file.write_all(payload).await?;
+        self.file.write_all(&header.encode())?;
+        self.file.write_all(payload)?;
         self.offset += record_size;
 
         Ok(DiskPointer {
@@ -317,16 +316,16 @@ impl PackFile for DiskPackFile {
         })
     }
 
-    async fn sync(&mut self) -> Result<(), StorageError> {
-        self.file.flush().await?;
-        self.file.get_ref().sync_data().await?;
+    fn sync(&mut self) -> Result<(), StorageError> {
+        self.file.flush()?;
+        self.file.get_ref().sync_data()?;
         Ok(())
     }
 
-    async fn rotate_segment(&mut self, next_segment_id: u32) -> Result<(), StorageError> {
-        self.sync().await?;
+    fn rotate_segment(&mut self, next_segment_id: u32) -> Result<(), StorageError> {
+        self.sync()?;
         let (file, offset) =
-            Self::open_file(&self.dir, &self.prefix, self.writer_id, next_segment_id).await?;
+            Self::open_file(&self.dir, &self.prefix, self.writer_id, next_segment_id)?;
         self.file = BufWriter::with_capacity(PACK_WRITE_BUFFER, file);
         self.segment_id = next_segment_id;
         self.offset = offset;
@@ -355,7 +354,7 @@ impl PackFile for MemoryPackFile {
         self.buf.len() as u64
     }
 
-    async fn write_record(
+    fn write_record(
         &mut self,
         header: &RecordHeader,
         payload: &[u8],
@@ -374,11 +373,11 @@ impl PackFile for MemoryPackFile {
         })
     }
 
-    async fn sync(&mut self) -> Result<(), StorageError> {
+    fn sync(&mut self) -> Result<(), StorageError> {
         Ok(())
     }
 
-    async fn rotate_segment(&mut self, next_segment_id: u32) -> Result<(), StorageError> {
+    fn rotate_segment(&mut self, next_segment_id: u32) -> Result<(), StorageError> {
         self.buf.clear();
         self.segment_id = next_segment_id;
         Ok(())

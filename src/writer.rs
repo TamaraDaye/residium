@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 use std::{future::Future, io, marker::PhantomData, path::PathBuf};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 //TODO: implement chunk writer functionality and create a status variable to decalre success on install and should reply object manifest for creation
 //of objects
@@ -21,44 +21,36 @@ use tokio::sync::{mpsc, oneshot};
 //TODO: also should do some clean up
 //TODO: Tests tests tests tests tests !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-
 pub enum ChunkCommand {
     PutChunk {
         chunk: Chunk,
-        reply: oneshot::Sender<Result<(), StorageError>>,
+        reply: mpsc::Sender<Result<(), StorageError>>,
     },
-
     Sync {
-        reply: oneshot::Sender<Result<(), StorageError>>,
+        reply: mpsc::Sender<Result<(), StorageError>>,
     },
     Abort {
-        reply: oneshot::Sender<Result<(), StorageError>>,
+        reply: mpsc::Sender<Result<(), StorageError>>,
     },
 }
 
 pub enum ManifestCommand {
     PutManifest {
         manifest: Manifest,
-        reply: oneshot::Sender<Result<ObjectMeta, StorageError>>,
+        reply: mpsc::Sender<Result<ObjectMeta, StorageError>>,
     },
 
     PutTombstone {
         tombstone: Tombstone,
-        reply: oneshot::Sender<Result<(), StorageError>>,
+        reply: mpsc::Sender<Result<(), StorageError>>,
     },
     Sync {
-        reply: oneshot::Sender<Result<(), StorageError>>,
+        reply: mpsc::Sender<Result<(), StorageError>>,
     },
 
     Shutdown {
-        reply: oneshot::Sender<Result<(), StorageError>>,
+        reply: mpsc::Sender<Result<(), StorageError>>,
     },
-}
-
-pub trait WriterRole: Send + 'static {
-    type Index: Clone + Send + Sync + 'static;
-    type Command: Send + 'static;
-    const FILE_PREFIX: &'static str;
 }
 
 pub enum WriterState {
@@ -69,118 +61,69 @@ pub enum WriterState {
     Stopped,
 }
 
-pub struct ChunkWriter;
-pub struct ObjectWriter;
-
-impl WriterRole for ChunkWriter {
-    type Index = ChunkIndex;
-    type Command = ChunkCommand;
-    const FILE_PREFIX: &'static str = "chunk";
+pub struct ChunkWritten {
+    key: ChunkKey, 
+    ptr:DiskPointer
 }
 
-impl WriterRole for ObjectWriter {
-    type Index = ObjectIndex;
-    type Command = ManifestCommand;
-    const FILE_PREFIX: &'static str = "manifest";
-}
+pub struct ManifestWritten(ObjectMeta);
 
-pub struct Writer<R: WriterRole, F: AsyncWrite + Unpin> {
+pub struct ChunkWriter<F: PackFile> {
     id: u32,
-    rx: mpsc::Receiver<R::Command>,
-    index: R::Index,
+    rx: async_channel::Receiver<ChunkCommand>,
+    done_tx: mpsc::Sender<Result<ChunkWritten, StorageError>>,
+    file: F,
+    next_segment_id: u32,
+    max_segment_bytes: u64,
     state: WriterState,
-    data_dir: Option<PathBuf>,
-    file: PackFile<F>,
-    _role: PhantomData<R>,
 }
 
-impl<R: WriterRole, F: SegmentIo> Writer<R, F> {
-    pub async fn new(
+pub struct ObjectWriter<F: PackFile> {
+    id: u32,
+    rx: mpsc::Receiver<ManifestCommand>,
+    done_tx: mpsc::Sender<Result<ManifestWritten, StorageError>>,
+    file: F,
+    next_segment_id: u32,
+    max_segment_bytes: u64,
+    state: WriterState,
+}
+
+impl<F: PackFile> ChunkWriter<F> {
+    fn new(
         id: u32,
-        rx: mpsc::Receiver<R::Command>,
-        data_dir: Option<PathBuf>,
-        index: R::Index,
-    ) -> Result<Self, StorageError> {
-        let writer = F::open(data_dir.as_deref(), R::FILE_PREFIX, id, 0).await?;
-        Ok(Self {
-            id,
-            rx,
-            index,
-            state: WriterState::Ready,
-            data_dir,
-            file: PackFile::new(writer, id),
-            _role: PhantomData,
-        })
-    }
+        rx: async_channel::Receiver<ChunkCommand>,
+        done_tx: mpsc::Sender<Result<ChunkWritten, StorageError>>,
+        file: F, 
+        segment_size: u64
 
-    async fn rotate_pack(&mut self) -> Result<(), StorageError> {
-        self.state = WriterState::Rotating;
-
-        if let Err(e) = self.file.pack.flush().await.and_then(|_| Ok(())) {
-            self.state = WriterState::Failed;
-            return Err(StorageError::Io(e));
-        }
-        self.file.pack.sync().await?;
-
-        let next_segment_id = self.file.segment_id + 1;
-
-        match F::open(
-            self.data_dir.as_deref(),
-            R::FILE_PREFIX,
-            self.id,
-            next_segment_id,
-        )
-        .await
-        {
-            Ok(next_writer) => {
-                self.file.reset_segment(next_writer, next_segment_id);
-                self.state = WriterState::Ready;
-                Ok(())
-            }
-            Err(e) => {
-                self.state = WriterState::Failed;
-                Err(e)
-            }
+    ) -> Self {
+        Self {
+            id, 
+            rx, 
+            done_tx, 
+            file, 
+            next_segment_id: 1, 
+            max_segment_bytes: segment_size,
+            state:WriterState::Ready
         }
     }
-}
 
-impl<F: SegmentIo> Writer<ChunkWriter, F> {
-    pub async fn run(&mut self) {
-        while let Some(cmd) = self.rx.recv().await {
-            match cmd {
+
+    async fn run(&mut self)  {
+        while let Ok(command) = self.rx.recv_blocking() {
+            match  command  {
                 ChunkCommand::PutChunk { chunk, reply } => {
-                    let exists = self.index.read().unwrap().contains_key(&chunk.key);
-
-                    if exists {
-                        let _ = reply.send(Ok(()));
-                        continue;
-                    }
-
-                    let header =
-                        encode_header(chunk.key.length as u64, &chunk.key.hash, RecordType::Chunk);
-
-                    let res = match self.write(&header, &chunk.chunk).await {
-                        Ok(dp) => {
-                            self.index.write().unwrap().insert(chunk.key, dp);
-                            Ok(())
-                        }
-                        Err(e) => Err(e),
-                    };
-
-                    let _ = reply.send(res);
+                    let header = RecordHeader::new(RecordType::Chunk, &chunk.data).unwrap();
+                    let dp  = self.file.write_record(header, chunk.data.as_ref()).unwrap();
+                    self.done_tx.send(Ok(ChunkWritten{ptr: dp, key: chunk.key})).await;
+                    reply.send(Ok(())).await;
                 }
-
                 ChunkCommand::Sync { reply } => {
-                    let _ = reply.send(self.file.pack.sync().await);
                 }
-                ChunkCommand::Shutdown { reply } => {
-                    let _ = reply.send(self.file.pack.sync().await);
-                    self.state = WriterState::Stopped;
-                    break;
+                ChunkCommand::Abort { reply } => {
+
                 }
             }
         }
     }
 }
-
